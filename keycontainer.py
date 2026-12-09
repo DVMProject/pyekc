@@ -1,23 +1,14 @@
-"""Read and write the EKC and DKF key containers used by DVMProject/kfdekc
+"""
+SPDX-License-Identifier: MIT
+
+PyEKC Key Container File Library
+MIT Open Source. Use is subject to license terms.
+DO NOT ALTER OR REMOVE COPYRIGHT NOTICES OR THIS FILE HEADER.
+
+Read and write the EKC and DKF key containers used by DVMProject/kfdekc
 and the legacy omahacommsys/KFDtool.
 
 Requires Python 3.9+ and `pip install cryptography`.
-
-Format summary (from KFDEKC.Container/ContainerUtilities.cs):
-
-EKC  = uint32 LE uncompressed length + gzip(<OuterContainer> XML)
-       The <InnerContainer> element is XML-Encryption AES-256-CBC (IV prefixed),
-       key = PBKDF2-HMAC-SHA512(password).
-DKF  = <personality> XML (not compressed) holding iv, salt and content params.
-       content = base64(AES-256-CBC(gzip(<personality> XML with keys))),
-       key = PBKDF2-HMAC-SHA1(password).
-
-EKC has two inner versions, chosen by KeyContainer.legacy:
-  1.0  legacy KFDtool: keys and groups. It refuses to open anything newer.
-  2.0  kfdekc: adds UKEKs, LLAs and their counters. Also reads 1.0.
-The DKF export is the same in both tools.
-
-Neither format has a MAC, so tampering cannot be reliably detected.
 """
 
 from __future__ import annotations
@@ -30,18 +21,89 @@ import struct
 import warnings
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from enum import IntEnum
 
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-__all__ = ["KeyContainer", "Key", "RsiKey", "Group", "ContainerError"]
+__all__ = ["KeyContainer", "Key", "RsiKey", "Group", "AlgorithmId", "ContainerError",
+           "KeyValidationError", "fix_des_parity", "has_valid_des_parity", "generate_key"]
 
 _XENC = "http://www.w3.org/2001/04/xmlenc#"
 _DKF_ALGS = {0x81: "Des", 0x84: "Aes"}
 
-
 class ContainerError(Exception):
     """Wrong password, or a corrupt or unsupported container."""
+
+class KeyValidationError(ValueError):
+    """A key has an unknown algorithm ID, the wrong length or bad DES parity."""
+
+class AlgorithmId(IntEnum):
+    """
+    P25 algorithm IDs, as listed in TIA-102.BAAC-D 2.8
+    """
+    ACCORDION = 0x00    # Type 1
+    BATON_ODD = 0x01    # Type 1
+    FIREFLY = 0x02      # Type 1
+    MAYFLY = 0x03       # Type 1
+    SAVILLE = 0x04      # Type 1
+    PADSTONE = 0x05     # Type 1
+    BATON_EVEN = 0x41   # Type 1
+    CLEAR = 0x80        # reserved for clear operation, cannot carry a key
+    DESOFB = 0x81
+    TDES = 0x83
+    AES256 = 0x84
+    AES128 = 0x85
+    DESXL = 0x9F
+    DVIXL = 0xA0
+    DVPXL = 0xA1
+    ADP = 0xAA          # RC4-based, 40-bit key
+
+    @property
+    def key_length(self) -> int | None:
+        """Required key length in bytes, or None if this library doesn't check it."""
+        return _KEY_LENGTHS.get(self)
+
+# DES algorithm IDs
+_DES_ALGS = (AlgorithmId.DESOFB, AlgorithmId.DESXL)
+
+# Lengths required for each algorithm
+_KEY_LENGTHS = {
+    AlgorithmId.DESOFB: 8, AlgorithmId.DESXL: 8,
+    AlgorithmId.AES256: 32, AlgorithmId.AES128: 16,
+    AlgorithmId.ADP: 5,
+}
+
+def has_valid_des_parity(key: bytes) -> bool:
+    """
+    True if every byte has odd parity (the low bit is the parity bit)
+    """
+    return all((b).bit_count() % 2 == 1 for b in key)
+
+def fix_des_parity(key: bytes) -> bytes:
+    """
+    Return the key with the low bit of every byte set to give odd parity
+    """
+    return bytes(b if (b).bit_count() % 2 == 1 else b ^ 1 for b in key)
+
+def generate_key(algorithm_id: AlgorithmId | int) -> bytes:
+    """
+    Random key of the right length (with correct parity for DES)
+    """
+    alg = AlgorithmId(algorithm_id)
+    if alg.key_length is None:
+        raise KeyValidationError(f"no key length is known for {alg.name}")
+    key = os.urandom(alg.key_length)
+    return fix_des_parity(key) if alg in _DES_ALGS else key
+
+def _check_key(alg: AlgorithmId, key: bytes) -> None:
+    if alg is AlgorithmId.CLEAR:
+        raise KeyValidationError("algorithm ID 0x80 is reserved for clear operation")
+    want = alg.key_length
+    if want is not None and len(key) != want:
+        raise KeyValidationError(f"{alg.name} needs a {want}-byte key, got {len(key)} bytes")
+    if alg in _DES_ALGS and not has_valid_des_parity(key):
+        raise KeyValidationError(f"{alg.name} key does not have odd parity (see fix_des_parity)")
 
 
 @dataclass
@@ -55,8 +117,39 @@ class Key:
     key_type_tek: bool = False
     key_type_kek: bool = False
     key_id: int = 1
-    algorithm_id: int = 0x84
+    algorithm_id: AlgorithmId = AlgorithmId.AES256
     key: bytes = field(default=b"", repr=False)  # repr=False: keep out of logs
+
+    def __setattr(self, name, value):
+        """
+        Perform type checking for certain values
+        """
+        if name == "algorithm_id":
+            try:
+                value = AlgorithmId(value)
+            except ValueError:
+                shown = f"0x{value:02X}" if isinstance(value, int) else repr(value)
+                raise KeyValidationError(f"unknown algorithm ID {shown}") from None
+        elif name == "key":
+            if not isinstance(value, (bytes, bytearray, memoryview)):
+                raise KeyValidationError("key must be bytes")
+            value = bytes(value)
+        super().__setattr__(name, value)
+
+    def __post_init__(self):
+        """
+        Validate the key data against the selected algorithm on init
+        """
+        self.validate()
+
+    def validate(self) -> None:
+        """
+        Raise KeyValidationError if the key doesn't suit its algorithm
+        """
+        try:
+            _check_key(self.algorithm_id, self.key)
+        except KeyValidationError as e:
+            raise KeyValidationError(f"key {self.name!r} (key ID {self.key_id}): {e}") from None
 
 
 @dataclass
@@ -96,8 +189,13 @@ class KeyContainer:
     next_lla_number: int = 1
     legacy: bool = False  # True = EKC inner version 1.0 (set by load_ekc)
 
+    def validate(self) -> None:
+        """Check every key in the container. Raises KeyValidationError."""
+        for item in (*self.keys, *self.ukeks, *self.llas):
+            item.validate()
+
     def add_key(self, **attrs) -> Key:
-        """Add a traffic key, assigning its container ID."""
+        """Add a traffic key, assigning its container ID. A valid key is required"""
         attrs.setdefault("name", f"Key {self.next_key_number}")
         item = Key(id=self.next_key_number, **attrs)
         self.next_key_number += 1
@@ -156,6 +254,8 @@ class KeyContainer:
             return cls._from_inner(inner)
         except ContainerError:
             raise
+        except KeyValidationError as e:
+            raise ContainerError(f"container holds an invalid key: {e}") from e
         except Exception as e:
             raise ContainerError("cannot read EKC (wrong password or corrupt file)") from e
 
@@ -198,6 +298,7 @@ class KeyContainer:
             raise ContainerError(
                 f"legacy EKC cannot store {len(self.ukeks)} UKEK(s) and {len(self.llas)} "
                 "LLA(s); pass legacy=False, or drop_rsi_keys=True to omit them")
+        self.validate()
         salt, iv = os.urandom(32), os.urandom(16)
         key = hashlib.pbkdf2_hmac("sha512", password.encode(), salt, 100_000, 32)
 
@@ -231,7 +332,7 @@ class KeyContainer:
                     elif kind is bytes:
                         text = value.hex().upper()
                     else:
-                        text = str(value)
+                        text = str(int(value)) if kind is int else str(value)
                     ET.SubElement(node, xml_name).text = text
 
         def add_counter(tag, value):
@@ -338,6 +439,8 @@ class KeyContainer:
             return container
         except ContainerError:
             raise
+        except KeyValidationError as e:
+            raise ContainerError(f"container holds an invalid key: {e}") from e
         except Exception as e:
             raise ContainerError("cannot read DKF (wrong password or corrupt file)") from e
 
@@ -360,6 +463,7 @@ class KeyContainer:
         return data, skipped
 
     def _build_dkf(self, password: str) -> tuple[bytes, list[Key]]:
+        self.validate()
         inner = ET.Element("personality", definition="1", device="1",
                            name="KFDtool EKC to DKF", family="KeyManager")
         values = ET.SubElement(inner, "valuedata")
